@@ -1,0 +1,349 @@
+rm(list = ls())
+gc()
+dir()
+# getwd()
+setwd("F:/Rcode/teahcer_wang_MACS/")
+library(DESeq2)
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+# 读取并预处理数据
+MCAO <- read.csv("all.genes.expression.annot.csv")
+MCAO <- na.omit(MCAO)
+MCAO <- MCAO[grep("ENSMUSG",MCAO$id),]
+colnames(MCAO)
+gene_desc <- MCAO[, c(1, 26, 27)]
+colnames(gene_desc) <- c("ensembl_id", "symbol", "description")
+# save(gene_desc, file = "小鼠基因描述.rdata")
+
+# colnames(MCAO)
+# ##我们需要定义出四个组是如何比较的
+# Control：20-22
+# Control_Inhi：23-25
+# Model：14-16
+# Model_Inhi：17-19
+
+# 创建基因ID到Symbol的映射
+gene_symbol_map <- gene_desc %>% 
+  dplyr::select(ensembl_id, symbol) %>%
+  dplyr::distinct(ensembl_id, .keep_all = TRUE)  # 确保每个ID只有一个Symbol
+
+# counts 定义各组样本列位置
+group_cols <- list(
+  Control = 20:22,
+  Control_Inhi = 23:25,
+  Model = 14:16,
+  Model_Inhi = 17:19
+)
+
+# # FPKM 定义各组样本列位置
+# group_cols_fpkm <- list(
+#   Control = 8:10,
+#   Control_Inhi = 11:13,
+#   Model = 2:4,
+#   Model_Inhi = 5:7
+# )
+# 创建所有两两比较组合
+comparisons <- list(
+  "Model_vs_Control" = c("Model", "Control"),
+  "Model_Inhi_vs_Model" = c("Model_Inhi", "Model"),
+  "Control_Inhi_vs_Control" = c("Control_Inhi", "Control"),
+  "Model_Inhi_vs_Control_Inhi" = c("Model_Inhi", "Control_Inhi"),
+  "Model_Inhi_vs_Control" = c("Model_Inhi", "Control"),
+  "Control_Inhi_vs_Model" = c("Control_Inhi", "Model")
+)
+
+# 创建空列表存储所有结果
+all_results <- list()
+
+# 设置期刊推荐配色方案
+sci_colors <- c(
+  "Up" = "#B2182B",     # 深红色，适合表示上调
+  "Down" = "#2166AC",   # 深蓝色，适合表示下调
+  "NoDiff" = "#ECF0F1"  # 浅灰色，代表无差异
+)
+
+
+# 循环处理每个比较
+for (comp_name in names(comparisons)) {
+  # 获取当前比较的两个组
+  group1 <- comparisons[[comp_name]][1]
+  group2 <- comparisons[[comp_name]][2]
+  
+  cat("Processing comparison:", comp_name, "(", group1, "vs", group2, ")...\n")
+  
+  # 提取当前比较的样本数据
+  comp_cols <- c(group_cols[[group1]], group_cols[[group2]])
+  MCAO_sub <- MCAO[, c(1, comp_cols)]  # 包含基因ID列
+  
+  # 设置行名并移除ID列
+  rownames(MCAO_sub) <- MCAO_sub$id
+  MCAO_sub <- MCAO_sub[, -1]
+  
+  # 确保数据是整数
+  countData <- as.matrix(MCAO_sub)
+  
+  # 检查数据是否整数
+  if(!all(countData == floor(countData))) {
+    warning("Non-integer values found, converting to integers")
+    
+    # 保存原始行名
+    original_rownames <- rownames(countData)
+    
+    # 转换为整数
+    countData <- apply(countData, 2, as.integer)
+    
+    # 恢复行名
+    rownames(countData) <- original_rownames
+  }
+  
+  # 过滤低表达基因 (至少3个样本计数>=10)
+  keep_genes <- apply(countData, 1, function(x) sum(x >= 1) >= 6)
+  countData <- countData[keep_genes, ]
+  
+  # 准备样本信息
+  sample_names <- colnames(countData)
+  group_info <- c(rep(group1, length(group_cols[[group1]])), 
+                  rep(group2, length(group_cols[[group2]])))
+  
+  database <- data.frame(
+    sample = sample_names,
+    group = factor(group_info, levels = c(group2, group1)) # 设置对照组水平
+  )
+  rownames(database) <- sample_names
+  
+  # 创建DESeq2对象
+  dds <- DESeqDataSetFromMatrix(
+    countData = countData,
+    colData = database,
+    design = ~ group
+  )
+  
+  # 差异表达分析
+  dds <- DESeq(dds)
+  
+  # 提取结果
+  res <- results(dds, contrast = c("group", group1, group2))
+  
+  # 添加差异表达标记
+  res_df <- as.data.frame(res)
+  res_df$ensembl_id <- rownames(res_df)  # 使用ensembl_id作为标识
+  
+  # 添加基因Symbol名称
+  res_df <- dplyr::left_join(res_df, gene_symbol_map, by = c("ensembl_id" = "ensembl_id"))
+  
+  # 处理可能的NA值
+  res_df$padj[is.na(res_df$padj)] <- 1  # 将NA的padj设为1
+  
+  res_df$change <- factor(
+    ifelse(
+      res_df$pvalue < 0.05 & abs(res_df$log2FoldChange) > 0.5,
+      ifelse(res_df$log2FoldChange > 0.5, "Up", "Down"),
+      "NoDiff"
+    ),
+    levels = c("Up", "Down", "NoDiff")
+  )
+  
+  # 添加标准化计数
+  norm_counts <- counts(dds, normalized = TRUE)
+  res_df <- cbind(res_df, as.data.frame(norm_counts))
+  
+  # 存储结果
+  all_results[[comp_name]] <- res_df
+  
+  # 添加显著基因标签（选择最显著的10个基因）
+  top_genes <- res_df %>%
+    dplyr::filter(change != "NoDiff") %>%
+    dplyr::group_by(change) %>%  # 按上下调分组
+    dplyr::arrange(padj, .by_group = TRUE) %>%  # 在每个组内按padj排序
+    dplyr::slice_head(n = 10) %>%  # 每组取前10个
+    dplyr::ungroup()  # 取消分组
+  
+  # 创建期刊级火山图（使用Symbol名称标注）
+  volcano <- ggplot(res_df, aes(x = log2FoldChange, y = -log10(pvalue), color = change)) +
+    geom_point(aes(alpha = ifelse(change == "NoDiff", 0.3, 1)), 
+               size = 1.5, shape = 16) +  # 减小点的大小
+    scale_color_manual(values = sci_colors) +
+    scale_alpha_identity() +
+    
+    # 添加阈值线
+    geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", color = "black", alpha = 0.5, size = 0.5) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black", alpha = 0.5, size = 0.5) +
+    
+    # 添加标签（使用Symbol名称）
+    geom_text_repel(
+      data = top_genes,
+      aes(label = symbol),
+      size = 2.5,  # 减小标签字号
+      box.padding = 0.3,  # 减小标签内边距
+      point.padding = 0.1,
+      segment.color = "grey50",
+      segment.size = 0.3,  # 减小线段粗细
+      max.overlaps = 20,
+      fontface = "italic"
+    ) +
+    
+    # 设置坐标轴和标题
+    labs(
+      title = paste0(group1, " vs. ", group2),
+      subtitle = paste0("Significant genes: ", 
+                        sum(res_df$change %in% "Up"), " up, ",
+                        sum(res_df$change %in% "Down"), " down"),
+      x = expression(Log[2]~Fold~Change),
+      y = expression(-Log[10]~italic(Pvalue)),
+      caption = paste0("Total genes: ", nrow(res_df),"  |log2FC| > 0.5, Pvalue < 0.05")
+    ) +
+    
+    # 期刊级主题设置 - 调整字号
+    theme_classic(base_size = 8) +  # 基础字号设为8pt
+    theme(
+      plot.title = element_text(size = 10, face = "bold", hjust = 0.5),  # 最大10pt
+      plot.subtitle = element_text(size = 8, hjust = 0.5, color = "grey30"),  # 8pt
+      axis.title = element_text(size = 8, face = "bold"),  # 8pt
+      axis.text = element_text(size = 6, color = "black"),  # 最小6pt
+      legend.position = "none",
+      panel.border = element_rect(color = "black", fill = NA, size = 0.5),  # 减小边框粗细
+      plot.caption = element_text(size = 6, color = "grey40", hjust = 0.5),  # 6pt
+      aspect.ratio = 4/3  # 宽高比调整为4:3
+    ) +
+    
+    # 坐标轴范围
+    coord_cartesian(
+      xlim = c(-max(abs(res_df$log2FoldChange), na.rm = TRUE) * 1.1,
+               max(abs(res_df$log2FoldChange), na.rm = TRUE) * 1.1),
+      ylim = c(0, max(-log10(res_df$pvalue), na.rm = TRUE) * 1.05)
+    )
+  
+  # 保存为高分辨率TIFF格式 - 尺寸调整为3x4英寸
+  ggsave(
+    paste0("Volcano_", gsub(" ", "_", comp_name), ".tiff"),
+    plot = volcano,
+    device = "tiff",
+    width = 3,  # 宽度3英寸
+    height = 4, # 高度4英寸
+    units = "in",
+    dpi = 600,
+    compression = "lzw"
+  )
+  
+  # 同时保存PDF版本
+  ggsave(
+    paste0("Volcano_", gsub(" ", "_", comp_name), ".pdf"),
+    plot = volcano,
+    device = "pdf",
+    width = 3,
+    height = 4
+  ) 
+  # 打印差异基因统计
+  cat("Differential expression summary:\n")
+  print(table(res_df$change))
+  cat("\n")
+}
+
+# 保存所有结果
+save(all_results, file = "Four_Groups_Pairwise_Comparisons.rdata")
+
+# # 单独保存每个比较结果
+# for (comp_name in names(all_results)) {
+#   assign(comp_name, all_results[[comp_name]])
+# }
+# 
+# save(list = names(all_results), file = "Individual_Comparisons.rdata")
+
+# 将他们改为
+# # 加载必要的包
+# library(tidyverse)
+# 
+# # 定义生成GSEA基因列表的函数
+# create_gsea_genelist <- function(res_df, id_col = "ensembl_id", lfc_col = "log2FoldChange", pval_col = "pvalue") {
+#   # 确保输入包含所需列
+#   required_cols <- c(id_col, lfc_col, pval_col)
+#   if (!all(required_cols %in% colnames(res_df))) {
+#     stop(paste("输入数据框缺少必需的列:", paste(required_cols, collapse = ", ")))
+#   }
+#   
+#   # 创建排序基因列表
+#   res_df %>%
+#     dplyr::select(!!sym(id_col), !!sym(lfc_col), !!sym(pval_col)) %>%
+#     dplyr::mutate(
+#       fcsign = sign(!!sym(lfc_col)),
+#       logP = -log10(!!sym(pval_col)),
+#       metric = logP * fcsign  # 使用乘法避免除以零
+#     ) %>%
+#     dplyr::arrange(desc(metric)) %>%
+#     dplyr::filter(!is.na(metric)) %>%
+#     dplyr::pull(metric, name = !!sym(id_col))
+# }
+# 
+# # 加载之前的分析结果
+# load("Four_Groups_Pairwise_Comparisons.rdata")
+# 
+# # 为每个比较创建GSEA基因列表
+# gsea_gene_lists <- list()
+# 
+# # 处理每个比较结果
+# for (comp_name in names(all_results)) {
+#   cat("Processing GSEA gene list for:", comp_name, "\n")
+#   
+#   # 获取当前比较的结果数据框
+#   res_df <- all_results[[comp_name]]
+#   
+#   # 创建排序基因列表
+#   gene_list <- create_gsea_genelist(res_df)
+#   
+#   # 存储结果 - 直接使用比较组名称
+#   gsea_gene_lists[[comp_name]] <- gene_list
+# }
+# 
+# # 保存结果 - 直接使用原始比较组名称
+# save(gsea_gene_lists, file = "GSEA_GeneLists_by_Comparison.rdata")
+# 
+# # 可选：保存为更易读的文件名
+# # saveRDS(gsea_gene_lists, file = "GSEA_GeneLists.rds")
+# 
+# # 打印可用比较组
+# cat("可用的GSEA基因列表:\n")
+# print(names(gsea_gene_lists))
+# 加载必要的包
+library(tidyverse)
+
+# 定义新的生成GSEA基因列表的函数（使用stat列）
+create_gsea_genelist_stat <- function(res_df, id_col = "ensembl_id", stat_col = "stat") {
+  # 确保输入包含所需列
+  required_cols <- c(id_col, stat_col)
+  if (!all(required_cols %in% colnames(res_df))) {
+    stop(paste("输入数据框缺少必需的列:", paste(required_cols, collapse = ", ")))
+  }
+  
+  # 创建排序基因列表
+  res_df %>%
+    dplyr::select(!!sym(id_col), !!sym(stat_col)) %>%
+    dplyr::filter(!is.na(!!sym(stat_col))) %>%  # 去除NA值
+    dplyr::arrange(desc(!!sym(stat_col))) %>%   # 按stat降序排列
+    dplyr::pull(!!sym(stat_col), name = !!sym(id_col))  # 返回命名向量
+}
+
+# 加载之前的分析结果
+load("Four_Groups_Pairwise_Comparisons.rdata")
+
+# 为每个比较创建GSEA基因列表
+gsea_gene_lists <- list()
+
+# 处理每个比较结果
+for (comp_name in names(all_results)) {
+  cat("Processing GSEA gene list for:", comp_name, "\n")
+  
+  # 获取当前比较的结果数据框
+  res_df <- all_results[[comp_name]]
+  
+  # 创建排序基因列表（使用stat列）
+  # gene_list <- create_gsea_genelist_stat(res_df)
+  # 创建排序基因列表（使用stat列）
+  gene_list <- create_gsea_genelist_stat(res_df,stat_col = "stat")
+  # 存储结果
+  gsea_gene_lists[[comp_name]] <- gene_list
+}
+
+# 保存结果
+save(gsea_gene_lists, file = "GSEA_GeneLists_by_Comparison.rdata")
